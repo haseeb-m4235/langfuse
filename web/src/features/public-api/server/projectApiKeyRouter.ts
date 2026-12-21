@@ -9,8 +9,10 @@ import { apiKeyCreationRoleSchema } from "@/src/features/public-api/server/apiKe
 import {
   createApiKey,
   deleteApiKey,
+  listApiKeys,
   updateApiKey,
 } from "@/src/features/apiKeys/server/apiKeyService";
+import { toLegacyApiKeyRow } from "@/src/features/public-api/server/toLegacyApiKeyRow";
 
 export const projectApiKeysRouter = createTRPCRouter({
   byProjectId: protectedProjectProcedure
@@ -26,49 +28,18 @@ export const projectApiKeysRouter = createTRPCRouter({
         scope: "apiKeys:read",
       });
 
-      const apiKeys = await ctx.prisma.apiKey.findMany({
-        where: {
+      const { apiKeys } = await listApiKeys({
+        ctx,
+        input: {
+          orgId: ctx.session.orgId,
+          scopes: ["PROJECT"],
           projectId: input.projectId,
-          scope: "PROJECT",
-          isInAppAgentKey: false,
-        },
-        select: {
-          id: true,
-          createdAt: true,
-          expiresAt: true,
-          lastUsedAt: true,
-          note: true,
-          publicKey: true,
-          displaySecretKey: true,
-          createdByUser: {
-            select: {
-              id: true,
-              name: true,
-              email: true,
-              image: true,
-            },
-          },
-          createdByApiKey: {
-            select: {
-              id: true,
-              publicKey: true,
-            },
-          },
-          roleAssignments: {
-            select: { systemRole: true },
-            orderBy: { createdAt: "asc" },
-            take: 1,
-          },
-        },
-        orderBy: {
-          createdAt: "asc",
+          includeGatewayKeys: true,
+          orderBy: { column: "createdAt", order: "ASC" },
         },
       });
 
-      return apiKeys.map(({ roleAssignments, ...apiKey }) => ({
-        ...apiKey,
-        role: roleAssignments.at(0)?.systemRole ?? null,
-      }));
+      return apiKeys.map(toLegacyApiKeyRow);
     }),
   create: protectedProjectProcedure
     .input(

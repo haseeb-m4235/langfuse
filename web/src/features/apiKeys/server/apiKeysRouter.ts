@@ -1,11 +1,14 @@
 import * as z from "zod";
 
-import { StringNoHTML } from "@langfuse/shared";
+import { paginationZod, StringNoHTML } from "@langfuse/shared";
+import { ApiKeyScope } from "@langfuse/shared/src/db";
 
 import { apiKeyRolesOfferedForScope } from "@/src/features/apiKey/fns/apiKeyRolesOfferedForScope";
 import {
+  apiKeyListOrderColumns,
   createApiKey,
   deleteApiKey,
+  listApiKeys,
   updateApiKey,
 } from "@/src/features/apiKeys/server/apiKeyService";
 import { throwIfNoEntitlement } from "@/src/features/entitlements/server/hasEntitlement";
@@ -50,8 +53,24 @@ const createInput = z.discriminatedUnion("scope", [
   }),
 ]);
 
+/** listApiKeysInput is one sorted page of an org's keys in the given scopes */
+const listApiKeysInput = z.object({
+  orgId: z.string(),
+  scopes: z.array(z.enum(ApiKeyScope)).min(1),
+  ...paginationZod,
+  orderBy: z
+    .object({
+      column: z.enum(apiKeyListOrderColumns),
+      order: z.enum(["ASC", "DESC"]),
+    })
+    .nullish(),
+});
+
 /** apiKeysRouter manages the organization's user, project, and organization api keys */
 export const apiKeysRouter = createTRPCRouter({
+  list: protectedOrganizationProcedure
+    .input(listApiKeysInput)
+    .query(listApiKeys),
   update: protectedOrganizationProcedure
     .input(
       z.discriminatedUnion("scope", [
