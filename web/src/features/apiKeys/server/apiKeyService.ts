@@ -1,4 +1,5 @@
 import {
+  type FilterState,
   ForbiddenError,
   InvalidRequestError,
   LangfuseNotFoundError,
@@ -24,6 +25,7 @@ import {
 import { GATEWAY_KEY_ROLES } from "@/src/features/ai-gateway/fns/separateGatewayApiKeys";
 import { invalidateGatewayResolveCacheForApiKey } from "@/src/features/ai-gateway/server/resolve/gatewayResolveCache";
 import { excludeGatewayApiKeys } from "@/src/features/ai-gateway/server/apiKey/excludeGatewayApiKeys";
+import { apiKeyFilterToSql } from "@/src/features/apiKeys/server/apiKeyFilterToSql";
 import { auditLog } from "@/src/features/audit-logs/auditLog";
 import { type Principal } from "@/src/features/auth/policy/types";
 import { type ServerContext } from "@/src/features/context/server";
@@ -545,6 +547,7 @@ export async function listApiKeys({
     OR: visible,
     isInAppAgentKey: false,
     ...gatewayKeysWhere(input.includeGatewayKeys),
+    AND: [await filteredApiKeysWhere(ctx, input)],
   };
   const [apiKeys, totalCount] = await Promise.all([
     ctx.prisma.apiKey.findMany({
@@ -649,6 +652,20 @@ function gatewayKeysWhere(
   return excludeGatewayApiKeys;
 }
 
+/** filteredApiKeysWhere narrows to the org's keys that match the filter */
+async function filteredApiKeysWhere(
+  ctx: ServerContext,
+  { orgId, filter }: ListApiKeysInput,
+): Promise<Prisma.ApiKeyWhereInput> {
+  if (!filter || filter.length === 0) return {};
+  const rows = await ctx.prisma.$queryRaw<{ id: string }[]>`
+    SELECT ak.id FROM api_keys ak
+    LEFT JOIN projects p ON p.id = ak.project_id
+    WHERE COALESCE(ak.organization_id, p.org_id) = ${orgId}
+    AND ${apiKeyFilterToSql(filter)}`;
+  return { id: { in: rows.map((row) => row.id) } };
+}
+
 /** apiKeyListOrder sorts by the requested column first, then the default order */
 function apiKeyListOrder(
   orderBy: ApiKeyListOrderBy | null | undefined,
@@ -732,6 +749,7 @@ export type ListApiKeysInput = {
   scopes: ApiKeyScope[];
   projectId?: string;
   includeGatewayKeys?: boolean;
+  filter?: FilterState | null;
   page?: number;
   limit?: number;
   orderBy?: ApiKeyListOrderBy | null;
