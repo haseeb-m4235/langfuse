@@ -7,7 +7,7 @@ import {
 } from "@langfuse/shared";
 import { ApiKeyScope } from "@langfuse/shared/src/db";
 
-import { apiKeyRolesOfferedForScope } from "@/src/features/apiKey/fns/apiKeyRolesOfferedForScope";
+import { apiKeyRolesOfferedForScope } from "@/src/features/apiKeys/fns/apiKeyRolesOfferedForScope";
 import {
   apiKeyListOrderColumns,
   createApiKey,
