@@ -1,77 +1,52 @@
 import { useCallback, useMemo, useState } from "react";
 
-import {
-  type ColumnDefinition,
-  type FilterState,
-  type OrderByState,
-} from "@langfuse/shared";
+import { type FilterState } from "@langfuse/shared";
 
 import { ConfirmationDialogController } from "@/src/components/design-system/ConfirmationDialogController/ConfirmationDialogController";
-import { FilterInput } from "@/src/components/design-system/fields/FilterInput/FilterInput";
 import { type AsyncTableData } from "@/src/components/design-system/table/Table";
-import useSessionStorage from "@/src/components/useSessionStorage";
-import { apiKeyFilterColumns } from "@/src/features/apiKeys/apiKeyFilterColumns";
 import { ApiKeyNameDialogController } from "@/src/features/apiKeys/components/ApiKeyNameDialogController";
+import { ApiKeyPermissionsPopup } from "@/src/features/apiKeys/components/ApiKeyPermissionsPopup";
+import { type ViewedPermissions } from "@/src/features/apiKeys/components/ApiKeyPermissionsCell";
 import { canChangeServiceApiKey } from "@/src/features/apiKeys/fns/canChangeServiceApiKey";
+import { useApiKeyListPage } from "@/src/features/apiKeys/hooks/useApiKeyListPage";
 import { useSessionAuthorizationContext } from "@/src/features/apiKeys/hooks/useSessionAuthorizationContext";
-import { apiKeyPermissionPopupDisplay } from "@/src/features/apiKey/fns/apiKeyPermissionPopupDisplay";
-import { apiKeyResourceKinds } from "@/src/features/apiKey/fns/apiKeyResourceKinds";
 import { type AuthorizationContext } from "@/src/features/auth/policy/types";
 import { usePostHogClientCapture } from "@/src/features/posthog-analytics/usePostHogClientCapture";
-import { RolePermissionPopup } from "@/src/features/rbac/components/RolePermissionPopup";
 import { api, reportNonTrpcError } from "@/src/utils/api";
 import { type RouterOutput } from "@/src/utils/types";
 import {
   ServiceAccountApiKeyTable,
   type ServiceAccountApiKeyRow,
-  type ViewedPermissions,
 } from "./ServiceAccountApiKeyTable";
-
-const sortableColumns = ["name", "createdAt", "expiresAt"] as const;
 
 const serviceAccountScopes: ("ORGANIZATION" | "PROJECT")[] = [
   "ORGANIZATION",
   "PROJECT",
 ];
 
-/** ConnectedServiceAccountApiKeyTable loads, filters, renames and deletes the service account API keys the viewer may see, starting narrowed to initialProjectId */
+/** ConnectedServiceAccountApiKeyTable loads, renames and deletes the service account API keys the viewer may see that match the page's search and filter */
 export function ConnectedServiceAccountApiKeyTable({
   orgId,
   orgName,
-  projects,
-  initialProjectId,
   searchQuery,
+  filter,
 }: {
   orgId: string;
   orgName: string;
-  projects: { id: string; name: string }[];
-  initialProjectId?: string;
   searchQuery: string;
+  filter: FilterState;
 }) {
   const capture = usePostHogClientCapture();
   const utils = api.useUtils();
-  const [filter, setFilter] = useState<FilterState>(() =>
-    projectFilter(initialProjectId),
-  );
-  const filterColumns = useMemo(
-    () => withProjectOptions(apiKeyFilterColumns, projects),
-    [projects],
-  );
-  const [orderBy, setOrderBy] = useState<OrderByState>(null);
-  const pagination = usePagination(
-    orgId,
-    `${searchQuery}\0${JSON.stringify(filter)}`,
-  );
   const [viewedPermissions, setViewedPermissions] =
     useState<ViewedPermissions | null>(null);
 
-  const apiKeys = api.apiKeys.list.useQuery({
+  const { apiKeys, orderBy, setOrderBy, pagination } = useApiKeyListPage({
     orgId,
     scopes: serviceAccountScopes,
-    filter: withNameSearch(filter, searchQuery),
-    orderBy: toListOrderBy(orderBy),
-    page: pagination.state.pageIndex,
-    limit: pagination.state.pageSize,
+    searchQuery,
+    filter,
+    pageSizeKey: "serviceAccountApiKeys",
   });
   const tableData = useTableData(apiKeys, orgId, orgName);
 
@@ -118,13 +93,6 @@ export function ConnectedServiceAccountApiKeyTable({
                   state: pagination.state,
                   onChange: pagination.onChange,
                 }}
-                toolbarContent={
-                  <FilterInput
-                    columns={filterColumns}
-                    value={filter}
-                    onChange={setFilter}
-                  />
-                }
                 onEditName={openEditNameDialog}
                 onViewPermissions={onViewPermissions}
                 onDelete={openDeleteDialog}
@@ -133,41 +101,12 @@ export function ConnectedServiceAccountApiKeyTable({
           </ConfirmationDialogController>
         )}
       </ApiKeyNameDialogController>
-      <RolePermissionPopup
-        open={viewedPermissions !== null}
-        onOpenChange={(open) => {
-          if (!open) setViewedPermissions(null);
-        }}
-        role={viewedPermissions?.role ?? null}
-        display={(role) =>
-          apiKeyPermissionPopupDisplay(role, viewedScope(viewedPermissions))
-        }
-        resourceKinds={apiKeyResourceKinds(viewedScope(viewedPermissions))}
+      <ApiKeyPermissionsPopup
+        viewed={viewedPermissions}
+        onClose={() => setViewedPermissions(null)}
       />
     </>
   );
-}
-
-/** usePagination keeps the page size per organization and returns to the first page when the filter changes */
-function usePagination(orgId: string, filterKey: string) {
-  const [pageSize, setPageSize] = useSessionStorage(
-    `serviceAccountApiKeys_${orgId}_pageSize`,
-    10,
-  );
-  const [pageIndex, setPageIndex] = useState(0);
-  const [pageIndexFilterKey, setPageIndexFilterKey] = useState(filterKey);
-  if (pageIndexFilterKey !== filterKey) {
-    setPageIndexFilterKey(filterKey);
-    setPageIndex(0);
-  }
-
-  return {
-    state: { pageIndex, pageSize },
-    onChange: (state: { pageIndex: number; pageSize: number }) => {
-      setPageIndex(state.pageIndex);
-      setPageSize(state.pageSize);
-    },
-  };
 }
 
 /** useTableData maps the list query onto the table's rows, marking those the viewer may change */
@@ -187,72 +126,12 @@ function useTableData(apiKeys: ListQuery, orgId: string, orgName: string) {
   }, [apiKeys.data, apiKeys.isError, ctx, orgId, orgName]);
 }
 
-/** projectFilter narrows the list to one project, or not at all */
-function projectFilter(projectId: string | undefined): FilterState {
-  if (!projectId) return [];
-  return [
-    {
-      column: "project",
-      type: "stringOptions",
-      operator: "any of",
-      value: [projectId],
-    },
-  ];
-}
-
-/** withProjectOptions offers the org's projects, by name, on the project filter column */
-function withProjectOptions(
-  columns: ColumnDefinition[],
-  projects: { id: string; name: string }[],
-): ColumnDefinition[] {
-  return columns.map((column) => {
-    if (column.id !== "project" || column.type !== "stringOptions") {
-      return column;
-    }
-    return {
-      ...column,
-      options: projects.map((project) => ({
-        value: project.id,
-        displayValue: project.name,
-      })),
-    };
-  });
-}
-
-/** withNameSearch adds the page search as a name condition */
-function withNameSearch(filter: FilterState, searchQuery: string): FilterState {
-  const query = searchQuery.trim();
-  if (!query) return filter;
-  return [
-    ...filter,
-    { column: "name", type: "string", operator: "contains", value: query },
-  ];
-}
-
-/** toListOrderBy keeps a sort on a column the list can sort by */
-function toListOrderBy(orderBy: OrderByState) {
-  if (!orderBy || !isSortableColumn(orderBy.column)) return null;
-  return { column: orderBy.column, order: orderBy.order };
-}
-
-/** isSortableColumn reports whether the list can sort by the column */
-function isSortableColumn(column: string): column is SortableColumn {
-  return sortableColumns.some((sortable) => sortable === column);
-}
-
 /** noResultsMessage tells a filtered empty list apart from an empty one */
 function noResultsMessage(searchQuery: string, filter: FilterState) {
   if (searchQuery.trim() || filter.length > 0) {
     return "No API keys match the current search.";
   }
   return "No service account API keys";
-}
-
-/** viewedScope is the scope whose permissions the popup lists */
-function viewedScope(
-  permissions: ViewedPermissions | null,
-): ViewedPermissions["scope"] {
-  return permissions?.scope ?? "organization";
 }
 
 /** toRow maps a listed key onto a table row */
@@ -321,5 +200,3 @@ type ListQuery = {
   data?: RouterOutput["apiKeys"]["list"];
   isError: boolean;
 };
-
-type SortableColumn = (typeof sortableColumns)[number];

@@ -15,6 +15,7 @@ import {
   listApiKeys,
   updateApiKey,
 } from "@/src/features/apiKeys/server/apiKeyService";
+import { withOwnerActions } from "@/src/features/apiKeys/server/apiKeyOwnerActions";
 import { throwIfNoEntitlement } from "@/src/features/entitlements/server/hasEntitlement";
 import {
   authenticatedProcedure,
@@ -77,7 +78,13 @@ const listApiKeysInput = z.object({
 export const apiKeysRouter = createTRPCRouter({
   list: protectedOrganizationProcedure
     .input(listApiKeysInput)
-    .query(listApiKeys),
+    .query(async ({ ctx, input }) => {
+      const { apiKeys, totalCount } = await listApiKeys({ ctx, input });
+      return {
+        apiKeys: await withOwnerActions({ ctx, orgId: input.orgId, apiKeys }),
+        totalCount,
+      };
+    }),
   update: protectedOrganizationProcedure
     .input(z.object({ orgId: z.string(), id: z.string(), name: StringNoHTML }))
     .mutation(updateApiKey),
