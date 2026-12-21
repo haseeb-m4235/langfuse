@@ -11,11 +11,24 @@ import {
   UserId,
 } from "@langfuse/shared/rbac";
 
+import { cacheResolvedGatewayKey } from "@/src/__tests__/fixtures/gatewayResolveCache";
 import { createSession } from "@/src/__tests__/fixtures/session-factory";
 import { handleDeleteApiKey } from "@/src/ee/features/admin-api/server/projects/projectById/apiKeys/apiKeyById";
+import { authenticator } from "@/src/features/apiKey/authenticator";
+import { AuthenticatorCache } from "@/src/features/apiKey/authenticatorCache";
+import { parseAuthorizationHeader } from "@/src/features/apiKey/helpers/parseAuthorizationHeader";
 import { withPrisma } from "@/src/features/context/withPrisma";
+import { env } from "@/src/env.mjs";
 import { appRouter } from "@/src/server/api/root";
 import { createInnerTRPCContext } from "@/src/server/api/trpc";
+
+vi.mock("@/src/env.mjs", async (importOriginal) => {
+  const actual = await importOriginal<{ env: typeof env }>();
+  return { ...actual, env: { ...actual.env } };
+});
+
+const originalGatewayCacheEnabled =
+  env.LANGFUSE_AI_GATEWAY_CACHE_RESOLVE_ENABLED;
 
 describe("apiKeys.delete", () => {
   let orgId: string;
@@ -47,6 +60,9 @@ describe("apiKeys.delete", () => {
   });
 
   afterEach(async () => {
+    Object.assign(env, {
+      LANGFUSE_AI_GATEWAY_CACHE_RESOLVE_ENABLED: originalGatewayCacheEnabled,
+    });
     await prisma.organization.delete({ where: { id: orgId } });
     await prisma.user.deleteMany({
       where: { id: { in: [owner, member, otherMember] } },
@@ -92,6 +108,9 @@ describe("apiKeys.delete", () => {
       });
 
       await expect(exists(key.id)).resolves.toBe(false);
+      await expect(
+        prisma.roleAssignment.count({ where: { apiKeyId: key.id } }),
+      ).resolves.toBe(0);
     });
 
     it("forbids a project member without apiKeys:CUD", async () => {
@@ -223,6 +242,9 @@ describe("apiKeys.delete", () => {
 
   it("audits the delete as the caller", async () => {
     const key = await createProjectKey(projectId);
+    const { fastHashedSecretKey } = await prisma.apiKey.findUniqueOrThrow({
+      where: { id: key.id },
+    });
 
     await callerFor(owner, "OWNER").apiKeys.delete({
       scope: "PROJECT",
@@ -234,7 +256,82 @@ describe("apiKeys.delete", () => {
     const audit = await prisma.auditLog.findFirstOrThrow({
       where: { resourceType: "apiKey", resourceId: key.id, action: "delete" },
     });
-    expect(audit).toMatchObject({ userId: owner, orgId, projectId });
+    expect(audit).toMatchObject({
+      userId: owner,
+      userOrgRole: SystemRoleId("OWNER"),
+      orgId,
+      projectId,
+    });
+    const before = JSON.parse(audit.before!);
+    expect(before.fastHashedSecretKey).toBe(fastHashedSecretKey);
+    expect(before).not.toHaveProperty("hashedSecretKey");
+  });
+
+  it("keeps a deleted key rejected when a request that read it before the delete caches it afterwards", async () => {
+    const key = await createProjectKey(projectId);
+    const authorization = `Basic ${Buffer.from(`${key.publicKey}:${key.secretKey}`).toString("base64")}`;
+    const authenticate = () =>
+      authenticator.authenticate({ headers: { authorization } });
+    await expect(authenticate()).resolves.toMatchObject({ success: true });
+    const credential = parseAuthorizationHeader(authorization);
+    const staleContext = await new AuthenticatorCache().get(credential);
+    expect(staleContext).not.toBeNull();
+
+    await callerFor(owner, "OWNER").apiKeys.delete({
+      scope: "PROJECT",
+      orgId,
+      projectId,
+      id: key.id,
+    });
+    await new AuthenticatorCache().set(credential, staleContext!);
+
+    await expect(authenticate()).resolves.toMatchObject({ success: false });
+  });
+
+  it("stops a deleted gateway key from resolving through the gateway cache", async () => {
+    Object.assign(env, { LANGFUSE_AI_GATEWAY_CACHE_RESOLVE_ENABLED: "true" });
+    const key = await createApiKey(prisma, {
+      tenant: OrganizationId(orgId),
+      scope: OrganizationId(orgId),
+      role: SystemRoleId("AI_GATEWAY_INFERENCE"),
+      createdBy: UserId(owner),
+      name: "Cached gateway key",
+    });
+    const isCached = await cacheResolvedGatewayKey({
+      orgId,
+      apiKeyId: key.id,
+      name: "Cached gateway key",
+    });
+    await expect(isCached()).resolves.toBe(true);
+
+    await callerFor(owner, "OWNER").apiKeys.delete({
+      scope: "ORGANIZATION",
+      orgId,
+      id: key.id,
+    });
+
+    await expect(isCached()).resolves.toBe(false);
+  });
+
+  it("lets an owner on a plan without admin-api still list and revoke existing org keys", async () => {
+    const key = await createOrgKey();
+    const caller = callerForSession(
+      createSession({
+        user: { id: owner },
+        organizations: [{ id: orgId, role: "OWNER", plan: "cloud:hobby" }],
+      }),
+    );
+
+    const { apiKeys } = await caller.apiKeys.list({
+      orgId,
+      scopes: ["ORGANIZATION"],
+      page: 0,
+      limit: 50,
+    });
+    expect(apiKeys.map(({ id }) => id)).toContain(key.id);
+    await caller.apiKeys.delete({ scope: "ORGANIZATION", orgId, id: key.id });
+
+    await expect(exists(key.id)).resolves.toBe(false);
   });
 
   describe("public API DELETE", () => {
@@ -289,9 +386,7 @@ describe("apiKeys.delete", () => {
   }
 
   function callerFor(userId: string, orgRole: Role, projectRole?: Role) {
-    const session = sessionFor(userId, orgRole, projectRole);
-    const ctx = createInnerTRPCContext({ session, headers: {} });
-    return appRouter.createCaller({ ...ctx, prisma });
+    return callerForSession(sessionFor(userId, orgRole, projectRole));
   }
 
   function serverContextFor(userId: string, orgRole: Role) {
@@ -326,6 +421,11 @@ describe("apiKeys.delete", () => {
     });
   }
 });
+
+function callerForSession(session: ReturnType<typeof createSession>) {
+  const ctx = createInnerTRPCContext({ session, headers: {} });
+  return appRouter.createCaller({ ...ctx, prisma });
+}
 
 async function createUser(label: string) {
   const user = await prisma.user.create({
