@@ -29,6 +29,13 @@ export const apiKeyFilterColumns: ColumnDefinition[] = [
     },
   },
   {
+    name: "Project",
+    id: "project",
+    type: "stringOptions",
+    internal: "COALESCE(ak.project_id, '')",
+    options: [],
+  },
+  {
     name: "User",
     id: "user",
     type: "string",

@@ -57,10 +57,11 @@ const createInput = z.discriminatedUnion("scope", [
   }),
 ]);
 
-/** listApiKeysInput is one sorted page of an org's keys in the given scopes */
+/** listApiKeysInput is one sorted page of an org's keys in the given scopes, optionally of one project */
 const listApiKeysInput = z.object({
   orgId: z.string(),
   scopes: z.array(z.enum(ApiKeyScope)).min(1),
+  projectId: z.string().optional(),
   filter: singleFilterList.nullish(),
   page: z.coerce.number().int().nonnegative().default(0),
   limit: paginationLimitZod,

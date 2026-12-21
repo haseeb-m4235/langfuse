@@ -1,5 +1,4 @@
 /* eslint-disable @typescript-eslint/no-use-before-define */
-import { type ComponentProps } from "react";
 import Header from "@/src/components/layouts/header";
 import { Button } from "@/src/components/ui/button";
 import { DisabledActionTooltip } from "@/src/components/design-system/DisabledActionTooltip/DisabledActionTooltip";
@@ -16,8 +15,6 @@ import { SettingsDangerZone } from "@/src/components/SettingsDangerZone";
 import { BillingSettings } from "@/src/ee/features/billing/components/BillingSettings";
 import { OrganizationUsageBreakdown } from "@/src/features/organization-usage/components/OrganizationUsageBreakdown";
 import { useHasEntitlement, usePlan } from "@/src/features/entitlements/hooks";
-import { useLock } from "@/src/features/plan-locks/hooks";
-import { LockedPage } from "@/src/features/plan-locks/components/LockedPage/LockedPage";
 import { SSOSettings } from "@/src/ee/features/sso-settings/components/SSOSettings";
 import { GroupsSettings } from "@/src/features/groups/components/GroupsSettings";
 import { type CloudConfigSchema, isCloudPlan } from "@langfuse/shared";
@@ -47,12 +44,6 @@ type OrganizationSettingsPage = {
 export function useOrganizationSettingsPages(): OrganizationSettingsPage[] {
   const { organization } = useQueryProjectOrOrganization();
   const showBillingSettings = useHasEntitlement("cloud-billing");
-  const hasAdminApiEntitlement = useHasEntitlement("admin-api");
-  const hasOrgApiKeyAccess = useHasOrganizationAccess({
-    organizationId: organization?.id,
-    scope: "organization:CRUD_apiKeys",
-  });
-  const adminApiLock = useLock("admin-api", { hasAccess: true });
   const canReadGroups = useHasOrganizationAccess({
     organizationId: organization?.id,
     scope: "groups:read",
@@ -81,9 +72,6 @@ export function useOrganizationSettingsPages(): OrganizationSettingsPage[] {
   });
   const plan = usePlan();
   const isLangfuseCloud = isCloudPlan(plan) ?? false;
-  // On Cloud, plan-gated settings are shown locked rather than hidden.
-  const showOrgApiKeySettings =
-    (hasAdminApiEntitlement || isLangfuseCloud) && hasOrgApiKeyAccess;
   const isCloudBillingAvailable = useIsCloudBillingAvailable();
   const showV4Migration = useV4UpgradeUiFlag();
 
@@ -98,11 +86,9 @@ export function useOrganizationSettingsPages(): OrganizationSettingsPage[] {
     // The billing page embeds the usage breakdown, so the usage page only
     // covers deployments without one (self-hosted).
     showUsageSettings: canReadUsage && !showBillingPage,
-    showOrgApiKeySettings,
     showGroups,
     showAuditLogs:
       (hasAuditLogsEntitlement || isLangfuseCloud) && canReadSettings,
-    adminApiLock: hasAdminApiEntitlement ? null : adminApiLock,
     showSsoSettings: isLangfuseCloud && canReadSettings,
     showV4Migration: showV4Migration && canReadSettings,
     showGeneralSettings: canReadSettings,
@@ -119,7 +105,6 @@ const getOrganizationSettingsPages = ({
   organization,
   showBillingSettings,
   showUsageSettings,
-  showOrgApiKeySettings,
   showGroups,
   showAuditLogs,
   showSsoSettings,
@@ -130,7 +115,6 @@ const getOrganizationSettingsPages = ({
   showOrganizationLlmConnections,
   showOrganizationModels,
   showFeaturePreviews,
-  adminApiLock,
 }: {
   organization: {
     id: string;
@@ -145,7 +129,6 @@ const getOrganizationSettingsPages = ({
   };
   showBillingSettings: boolean;
   showUsageSettings: boolean;
-  showOrgApiKeySettings: boolean;
   showGroups: boolean;
   showAuditLogs: boolean;
   showSsoSettings: boolean;
@@ -157,7 +140,6 @@ const getOrganizationSettingsPages = ({
   showOrganizationModels: boolean;
   showFeaturePreviews: boolean;
   /** Set when the plan lacks the admin API: the API keys page shows its lock instead. */
-  adminApiLock: Omit<ComponentProps<typeof LockedPage>, "id"> | null;
 }): OrganizationSettingsPage[] => [
   {
     title: "General",
@@ -219,25 +201,8 @@ const getOrganizationSettingsPages = ({
     title: "API Keys",
     slug: "api-keys",
     section: "Organization",
-    content: (
-      <div className="flex flex-col gap-6">
-        {adminApiLock ? (
-          <>
-            <Header
-              title="Organization API Keys"
-              help={{
-                description: "Learn more about organization API keys",
-                href: "https://langfuse.com/docs/api#org-scoped-routes",
-              }}
-            />
-            <LockedPage id="admin-api" {...adminApiLock} />
-          </>
-        ) : (
-          <ApiKeysSettings organization={organization} />
-        )}
-      </div>
-    ),
-    show: showOrgApiKeySettings,
+    cmdKKeywords: ["auth", "public key", "secret key"],
+    content: <ApiKeysSettings organization={organization} />,
   },
   {
     title: "LLM Connections",
