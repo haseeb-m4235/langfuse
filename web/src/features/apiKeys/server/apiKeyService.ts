@@ -3,9 +3,19 @@ import {
   InvalidRequestError,
   LangfuseNotFoundError,
 } from "@langfuse/shared";
-import { type Prisma } from "@langfuse/shared/src/db";
+import { type Prisma, type SystemRole } from "@langfuse/shared/src/db";
 import { logger } from "@langfuse/shared/src/server";
 import * as apiKeyRepository from "@langfuse/shared/src/server/auth/apiKeys";
+import {
+  ApiKeyId,
+  getSystemRoles,
+  OrganizationId,
+  ProjectId,
+  systemRoleAccessRights,
+  SystemRoleId,
+  UserId,
+  type Action,
+} from "@langfuse/shared/rbac";
 
 import { GATEWAY_KEY_ROLES } from "@/src/features/ai-gateway/fns/separateGatewayApiKeys";
 import { invalidateGatewayResolveCacheForApiKey } from "@/src/features/ai-gateway/server/resolve/gatewayResolveCache";
@@ -306,6 +316,159 @@ async function invalidateGatewayResolveCache({
   await invalidateGatewayResolveCacheForApiKey(fastHashedSecretKey);
 }
 
+/** createApiKey authorizes, creates and audits one API key of any scope */
+export async function createApiKey({
+  ctx,
+  input,
+}: {
+  ctx: ServerContext;
+  input: CreateApiKeyInput;
+}) {
+  assertRoleOfferedForScope(input);
+  return withTransaction(ctx, async (txCtx, tx) => {
+    const orgId = await authorizeCreate(txCtx, tx, input);
+    const created = await apiKeyRepository.createApiKey(tx, {
+      tenant: OrganizationId(orgId),
+      scope: toScopeId(input),
+      role: SystemRoleId(input.role),
+      createdBy: toCreatorId(txCtx),
+      name: input.name,
+      expiresAt: input.expiresAt,
+      predefinedKeys: input.predefinedKeys,
+    });
+    await auditLog({
+      ctx: txCtx,
+      input: {
+        resourceType: "apiKey",
+        resourceId: created.id,
+        action: "create",
+        after: { role: input.role, expiresAt: input.expiresAt ?? null },
+        orgId,
+        projectId: projectIdOf(input),
+      },
+    });
+    return created;
+  });
+}
+
+/** assertRoleOfferedForScope rejects a role an API key of the input's scope cannot hold */
+function assertRoleOfferedForScope(input: CreateApiKeyInput): void {
+  if (rolesForScope(input.scope).includes(input.role)) return;
+  throw new InvalidRequestError(
+    `Role ${input.role} cannot be assigned to a ${input.scope.toLowerCase()} API key`,
+  );
+}
+
+/** rolesForScope lists the roles an API key of a scope can be created with */
+function rolesForScope(scope: CreateApiKeyInput["scope"]): SystemRole[] {
+  if (scope === "PROJECT") {
+    return getSystemRoles({ owner: "project", principal: "apiKey" });
+  }
+  if (scope === "ORGANIZATION") {
+    return getSystemRoles({ owner: "organization", principal: "apiKey" });
+  }
+  return getSystemRoles({
+    owner: "organization",
+    principal: "apiKey",
+    legacy: false,
+  });
+}
+
+/** authorizeCreate checks the caller may create the key and returns the key's org */
+async function authorizeCreate(
+  ctx: ServerContext,
+  tx: Prisma.TransactionClient,
+  input: CreateApiKeyInput,
+): Promise<string> {
+  if (input.scope === "PROJECT") {
+    authorizeProjectKeyCreate(ctx, input);
+    return findProjectOrgId(tx, input.projectId);
+  }
+  if (input.scope === "USER") assertOwnUserKey(ctx, input);
+  else {
+    assertAccess({
+      ctx,
+      action: "organization:CRUD_apiKeys",
+      orgId: input.orgId,
+    });
+  }
+  if (grantsAction(input.role, "organization:manageOwnership")) {
+    assertAccess({
+      ctx,
+      action: "organization:manageOwnership",
+      orgId: input.orgId,
+    });
+  }
+  return input.orgId;
+}
+
+/** authorizeProjectKeyCreate requires project key management, plus ownership for an ownership-granting role */
+function authorizeProjectKeyCreate(
+  ctx: ServerContext,
+  { projectId, role }: Extract<CreateApiKeyInput, { scope: "PROJECT" }>,
+): void {
+  assertAccess({ ctx, action: "apiKeys:CUD", projectId });
+  if (!grantsAction(role, "projectMembers:manageOwnership")) return;
+  assertAccess({ ctx, action: "projectMembers:manageOwnership", projectId });
+}
+
+/** assertOwnUserKey allows an org member to create a key bound to themselves only */
+function assertOwnUserKey(
+  ctx: ServerContext,
+  input: Extract<CreateApiKeyInput, { scope: "USER" }>,
+): void {
+  assertAccess({
+    ctx,
+    action: "organizationSettings:read",
+    orgId: input.orgId,
+  });
+  if (principalUserId(ctx.principal) === input.userId) return;
+  throw new ForbiddenError("User API keys can only be created for yourself");
+}
+
+/** grantsAction reports whether a role's catalog policies allow an action */
+function grantsAction(role: SystemRole, action: Action): boolean {
+  return systemRoleAccessRights[role].policies.some(
+    (policy) =>
+      policy.effect === "ALLOW" &&
+      (policy.actions as Action[]).includes(action),
+  );
+}
+
+/** findProjectOrgId loads the org of a live project, hiding a missing one */
+async function findProjectOrgId(
+  tx: Prisma.TransactionClient,
+  projectId: string,
+): Promise<string> {
+  const project = await tx.project.findFirst({
+    where: { id: projectId, deletedAt: null },
+    select: { orgId: true },
+  });
+  if (!project) throw new LangfuseNotFoundError("Project not found");
+  return project.orgId;
+}
+
+/** toScopeId maps the input's scope to the repository's scope id */
+function toScopeId(input: CreateApiKeyInput) {
+  if (input.scope === "PROJECT") return ProjectId(input.projectId);
+  if (input.scope === "USER") return UserId(input.userId);
+  return OrganizationId(input.orgId);
+}
+
+/** toCreatorId records the calling principal as the key's creator */
+function toCreatorId({ principal }: ServerContext) {
+  if (principal.kind === "user") return UserId(principal.user.id);
+  if (principal.kind === "ephemeral") return UserId(principal.userId);
+  if (principal.kind === "apiKey") return ApiKeyId(principal.apiKeyId);
+  return "system";
+}
+
+/** projectIdOf is the project a project key belongs to */
+function projectIdOf(input: CreateApiKeyInput): string | undefined {
+  if (input.scope === "PROJECT") return input.projectId;
+  return undefined;
+}
+
 /** DeleteApiKeyInput selects one api key of one scope */
 export type DeleteApiKeyInput =
   | { scope: "PROJECT"; projectId: string; id: string }
@@ -335,3 +498,15 @@ export type UpdateApiKeyInput = DeleteApiKeyInput & { name: string };
 type UpdatableApiKey = NonNullable<
   Awaited<ReturnType<typeof findUpdatableApiKey>>
 >;
+
+/** CreateApiKeyInput is the resource a key is issued for and its settings */
+type CreateApiKeyInput = (
+  | { scope: "PROJECT"; projectId: string }
+  | { scope: "ORGANIZATION"; orgId: string }
+  | { scope: "USER"; orgId: string; userId: string }
+) & {
+  name?: string;
+  expiresAt?: Date | null;
+  role: SystemRole;
+  predefinedKeys?: { publicKey: string; secretKey: string };
+};
