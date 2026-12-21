@@ -1,6 +1,6 @@
 import * as z from "zod";
 
-import { paginationZod, StringNoHTML } from "@langfuse/shared";
+import { paginationLimitZod, StringNoHTML } from "@langfuse/shared";
 import { ApiKeyScope } from "@langfuse/shared/src/db";
 
 import { apiKeyRolesOfferedForScope } from "@/src/features/apiKey/fns/apiKeyRolesOfferedForScope";
@@ -57,7 +57,8 @@ const createInput = z.discriminatedUnion("scope", [
 const listApiKeysInput = z.object({
   orgId: z.string(),
   scopes: z.array(z.enum(ApiKeyScope)).min(1),
-  ...paginationZod,
+  page: z.coerce.number().int().nonnegative().default(0),
+  limit: paginationLimitZod,
   orderBy: z
     .object({
       column: z.enum(apiKeyListOrderColumns),

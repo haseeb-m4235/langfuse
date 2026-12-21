@@ -209,6 +209,22 @@ describe("apiKeys.list", () => {
     expect(totalCount).toBe(3);
   });
 
+  it("starts at the first page when no page is given", async () => {
+    const org = await createOrgWithKeys();
+    const caller = callerFor(org.alice.id, org, { orgRole: "OWNER" });
+
+    const { apiKeys } = await caller.apiKeys.list({
+      orgId: org.id,
+      scopes: ["ORGANIZATION", "PROJECT"],
+      limit: 2,
+    });
+
+    expect(apiKeys.map((key) => key.id)).toEqual([
+      org.keys.org,
+      org.keys.alpha,
+    ]);
+  });
+
   it("rejects a caller outside the organization", async () => {
     const org = await createOrgWithKeys();
     const other = await createOrgWithKeys();
