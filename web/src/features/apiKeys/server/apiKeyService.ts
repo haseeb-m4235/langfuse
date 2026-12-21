@@ -3,7 +3,11 @@ import {
   InvalidRequestError,
   LangfuseNotFoundError,
 } from "@langfuse/shared";
-import { type Prisma, type SystemRole } from "@langfuse/shared/src/db";
+import {
+  type ApiKeyScope,
+  type Prisma,
+  type SystemRole,
+} from "@langfuse/shared/src/db";
 import { logger } from "@langfuse/shared/src/server";
 import * as apiKeyRepository from "@langfuse/shared/src/server/auth/apiKeys";
 import {
@@ -19,6 +23,7 @@ import {
 
 import { GATEWAY_KEY_ROLES } from "@/src/features/ai-gateway/fns/separateGatewayApiKeys";
 import { invalidateGatewayResolveCacheForApiKey } from "@/src/features/ai-gateway/server/resolve/gatewayResolveCache";
+import { excludeGatewayApiKeys } from "@/src/features/ai-gateway/server/apiKey/excludeGatewayApiKeys";
 import { auditLog } from "@/src/features/audit-logs/auditLog";
 import { type Principal } from "@/src/features/auth/policy/types";
 import { type ServerContext } from "@/src/features/context/server";
@@ -28,6 +33,60 @@ import { assertAccess, hasAccess } from "@/src/features/rbac/utils/checkAccess";
 // Gateway traffic from keys without a bound user reports the key name as its user ID.
 const gatewayKeyNameRequired = "Gateway keys need a name";
 const userKeyOwnerOnly = "Only the key's owner can rename a user API key";
+
+/** apiKeyListOrderColumns are the columns listApiKeys can sort by */
+export const apiKeyListOrderColumns = [
+  "name",
+  "createdAt",
+  "expiresAt",
+  "lastUsedAt",
+] as const;
+
+/** apiKeyListSelect is what each listed key row reads */
+const apiKeyListSelect = {
+  id: true,
+  createdAt: true,
+  expiresAt: true,
+  lastUsedAt: true,
+  note: true,
+  publicKey: true,
+  displaySecretKey: true,
+  scope: true,
+  project: { select: { id: true, name: true } },
+  createdByUser: {
+    select: { id: true, name: true, email: true, image: true },
+  },
+  createdByApiKey: { select: { id: true, publicKey: true } },
+  user: { select: { id: true, name: true, email: true, image: true } },
+  roleAssignments: { select: { systemRole: true }, take: 2 },
+} satisfies Prisma.ApiKeySelect;
+
+/** defaultApiKeyListOrder groups keys by scope, then user, project and name */
+const defaultApiKeyListOrder: Prisma.ApiKeyOrderByWithRelationInput[] = [
+  { scope: "asc" },
+  { user: { name: { sort: "asc", nulls: "last" } } },
+  { project: { name: "asc" } },
+  { note: { sort: "asc", nulls: "last" } },
+  { createdAt: "asc" },
+  { id: "asc" },
+];
+
+/** apiKeyListColumnOrder sorts by one listApiKeys column */
+const apiKeyListColumnOrder: Record<
+  ApiKeyListOrderColumn,
+  (sort: Prisma.SortOrder) => Prisma.ApiKeyOrderByWithRelationInput
+> = {
+  name: (sort) => ({ note: { sort, nulls: "last" } }),
+  createdAt: (sort) => ({ createdAt: sort }),
+  expiresAt: (sort) => ({ expiresAt: { sort, nulls: "last" } }),
+  lastUsedAt: (sort) => ({ lastUsedAt: { sort, nulls: "last" } }),
+};
+
+/** prismaSortOrder maps a table sort direction onto Prisma's */
+const prismaSortOrder = {
+  ASC: "asc",
+  DESC: "desc",
+} as const satisfies Record<ApiKeyListOrderBy["order"], Prisma.SortOrder>;
 
 /** deleteApiKey deletes one api key the caller may delete and audits it as the caller */
 export async function deleteApiKey({
@@ -472,6 +531,164 @@ function projectIdOf(input: CreateApiKeyInput): string | undefined {
   return undefined;
 }
 
+/** listApiKeys returns one sorted page of the org's keys in scopes the caller may see */
+export async function listApiKeys({
+  ctx,
+  input,
+}: {
+  ctx: ServerContext;
+  input: ListApiKeysInput;
+}): Promise<{ apiKeys: ApiKeyListRow[]; totalCount: number }> {
+  const visible = await visibleApiKeysWhere(ctx, input);
+  if (visible.length === 0) return { apiKeys: [], totalCount: 0 };
+  const where: Prisma.ApiKeyWhereInput = {
+    OR: visible,
+    isInAppAgentKey: false,
+    ...gatewayKeysWhere(input.includeGatewayKeys),
+  };
+  const [apiKeys, totalCount] = await Promise.all([
+    ctx.prisma.apiKey.findMany({
+      where,
+      select: apiKeyListSelect,
+      orderBy: apiKeyListOrder(input.orderBy),
+      ...pageWindow(input),
+    }),
+    ctx.prisma.apiKey.count({ where }),
+  ]);
+  return { apiKeys: apiKeys.map(toApiKeyListRow), totalCount };
+}
+
+/** visibleApiKeysWhere is one clause per requested scope the caller may see keys in */
+async function visibleApiKeysWhere(
+  ctx: ServerContext,
+  input: ListApiKeysInput,
+): Promise<Prisma.ApiKeyWhereInput[]> {
+  const clauses = await Promise.all(
+    [...new Set(input.scopes)].map((scope) =>
+      visibleScopeWhere(ctx, scope, input),
+    ),
+  );
+  return clauses.flat();
+}
+
+/** visibleScopeWhere is the clause for the keys of one scope the caller may see */
+async function visibleScopeWhere(
+  ctx: ServerContext,
+  scope: ApiKeyScope,
+  { orgId, projectId }: ListApiKeysInput,
+): Promise<Prisma.ApiKeyWhereInput[]> {
+  switch (scope) {
+    case "ORGANIZATION":
+      return organizationKeysWhere(ctx, orgId);
+    case "PROJECT":
+      return projectKeysWhere(ctx, orgId, projectId);
+    case "USER":
+      return userKeysWhere(ctx, orgId);
+    default: {
+      const unknownScope: never = scope;
+      throw new Error(`Unknown api key scope ${String(unknownScope)}`);
+    }
+  }
+}
+
+/** organizationKeysWhere shows the org's own keys to holders of organization:CRUD_apiKeys */
+function organizationKeysWhere(
+  ctx: ServerContext,
+  orgId: string,
+): Prisma.ApiKeyWhereInput[] {
+  if (!canManageOrgApiKeys(ctx, orgId)) return [];
+  return [{ scope: "ORGANIZATION", orgId }];
+}
+
+/** projectKeysWhere shows the keys of each org project where the caller holds apiKeys:read */
+async function projectKeysWhere(
+  ctx: ServerContext,
+  orgId: string,
+  projectId: string | undefined,
+): Promise<Prisma.ApiKeyWhereInput[]> {
+  const projectIds = await readableProjectIds(ctx, orgId, projectId);
+  if (projectIds.length === 0) return [];
+  return [{ scope: "PROJECT", projectId: { in: projectIds } }];
+}
+
+/** readableProjectIds are the org's projects, narrowed to projectId, whose keys the caller may read */
+async function readableProjectIds(
+  ctx: ServerContext,
+  orgId: string,
+  projectId: string | undefined,
+): Promise<string[]> {
+  const projects = await ctx.prisma.project.findMany({
+    where: { orgId, id: projectId },
+    select: { id: true },
+  });
+  return projects
+    .map(({ id }) => id)
+    .filter((id) => hasAccess({ ctx, action: "apiKeys:read", projectId: id }));
+}
+
+/** userKeysWhere shows every member's user keys to org key managers, and others only their own */
+function userKeysWhere(
+  ctx: ServerContext,
+  orgId: string,
+): Prisma.ApiKeyWhereInput[] {
+  if (canManageOrgApiKeys(ctx, orgId)) return [{ scope: "USER", orgId }];
+  const userId = principalUserId(ctx.principal);
+  if (!userId) return [];
+  return [{ scope: "USER", orgId, userId }];
+}
+
+function canManageOrgApiKeys(ctx: ServerContext, orgId: string): boolean {
+  return hasAccess({ ctx, action: "organization:CRUD_apiKeys", orgId });
+}
+
+/** gatewayKeysWhere hides gateway keys unless they are asked for */
+function gatewayKeysWhere(
+  includeGatewayKeys: boolean | undefined,
+): Prisma.ApiKeyWhereInput {
+  if (includeGatewayKeys) return {};
+  return excludeGatewayApiKeys;
+}
+
+/** apiKeyListOrder sorts by the requested column first, then the default order */
+function apiKeyListOrder(
+  orderBy: ApiKeyListOrderBy | null | undefined,
+): Prisma.ApiKeyOrderByWithRelationInput[] {
+  if (!orderBy) return defaultApiKeyListOrder;
+  const sort = prismaSortOrder[orderBy.order];
+  return [
+    apiKeyListColumnOrder[orderBy.column](sort),
+    ...defaultApiKeyListOrder,
+  ];
+}
+
+/** pageWindow is the skip and take of a zero-based page, or every row without a limit */
+function pageWindow({
+  page,
+  limit,
+}: ListApiKeysInput): Pick<Prisma.ApiKeyFindManyArgs, "skip" | "take"> {
+  if (limit === undefined) return {};
+  return { skip: (page ?? 0) * limit, take: limit };
+}
+
+/** toApiKeyListRow names the key and flattens its role, null unless it has exactly one */
+function toApiKeyListRow({
+  note,
+  roleAssignments,
+  ...apiKey
+}: Prisma.ApiKeyGetPayload<{ select: typeof apiKeyListSelect }>) {
+  return {
+    ...apiKey,
+    name: note,
+    role: soleRole(roleAssignments),
+  };
+}
+
+/** soleRole is the one role assigned, or null for none or several */
+function soleRole(roleAssignments: { systemRole: SystemRole }[]) {
+  if (roleAssignments.length !== 1) return null;
+  return roleAssignments[0]?.systemRole ?? null;
+}
+
 /** DeleteApiKeyInput names one api key and the project or organization it must belong to */
 export type DeleteApiKeyInput = { id: string } & (
   | { orgId: string }
@@ -508,3 +725,26 @@ type CreateApiKeyInput = (
   role: SystemRole;
   predefinedKeys?: { publicKey: string; secretKey: string };
 };
+
+/** ListApiKeysInput is the org, the key scopes to list, an optional project narrowing, the page and the sort */
+export type ListApiKeysInput = {
+  orgId: string;
+  scopes: ApiKeyScope[];
+  projectId?: string;
+  includeGatewayKeys?: boolean;
+  page?: number;
+  limit?: number;
+  orderBy?: ApiKeyListOrderBy | null;
+};
+
+/** ApiKeyListOrderBy is a listApiKeys sort column and direction */
+type ApiKeyListOrderBy = {
+  column: ApiKeyListOrderColumn;
+  order: "ASC" | "DESC";
+};
+
+/** ApiKeyListOrderColumn is a column listApiKeys can sort by */
+type ApiKeyListOrderColumn = (typeof apiKeyListOrderColumns)[number];
+
+/** ApiKeyListRow is one key as the API key tables show it */
+export type ApiKeyListRow = ReturnType<typeof toApiKeyListRow>;
