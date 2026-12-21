@@ -1,25 +1,28 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { useRouter } from "next/router";
 
-import { Banner } from "@/src/components/design-system/Banner/Banner";
 import { SearchInput } from "@/src/components/design-system/fields/SearchInput/SearchInput";
 import Header from "@/src/components/layouts/header";
 import { ConnectedServiceAccountApiKeyTable } from "@/src/features/apiKeys/components/ServiceAccountApiKeyTable/ConnectedServiceAccountApiKeyTable";
-import { CreateApiKeyButton } from "@/src/features/public-api/components/CreateApiKeyButton";
-import { useHasOrganizationAccess } from "@/src/features/rbac/utils/checkOrganizationAccess";
+import { CreateApiKeyButton } from "@/src/features/apiKeys/components/CreateApiKeyButton";
+import { type ApiKeyResource } from "@/src/features/apiKeys/fns/apiKeyRoleDisabledReason";
 
-/** ApiKeysSettings is the organization settings page for API keys */
+/** ApiKeysSettings is the organization settings page for every API key the member may see, optionally narrowed to a project */
 export function ApiKeysSettings({
   organization,
 }: {
-  organization: { id: string; name: string };
+  organization: {
+    id: string;
+    name: string;
+    projects: { id: string; name: string; deletedAt?: Date | string | null }[];
+  };
 }) {
-  const hasAccess = useHasOrganizationAccess({
-    organizationId: organization.id,
-    scope: "organization:CRUD_apiKeys",
-  });
   const search = useSearch();
-
-  if (!hasAccess) return <AccessDenied />;
+  const projectId = useProjectIdParam();
+  const projects = useMemo(
+    () => organization.projects.filter((project) => !project.deletedAt),
+    [organization.projects],
+  );
 
   return (
     <div className="flex flex-col gap-6">
@@ -39,7 +42,10 @@ export function ApiKeysSettings({
             onSubmit={search.onSubmit}
           />
         </div>
-        <CreateApiKeyButton entityId={organization.id} scope="organization" />
+        <CreateApiKeyButton
+          orgId={organization.id}
+          defaultResource={defaultResource(organization.id, projectId)}
+        />
       </div>
       <section className="flex flex-col gap-2">
         <div className="flex flex-col gap-0.5">
@@ -51,27 +57,16 @@ export function ApiKeysSettings({
             project.
           </span>
         </div>
-        {/* Remount per organization so filters, sort and pages never carry over. */}
+        {/* Remount per organization and project link so filters, sort and pages never carry over. */}
         <ConnectedServiceAccountApiKeyTable
-          key={organization.id}
+          key={`${organization.id}:${projectId ?? ""}`}
           orgId={organization.id}
           orgName={organization.name}
+          projects={projects}
+          initialProjectId={projectId}
           searchQuery={search.query}
-          hasWriteAccess={hasAccess}
         />
       </section>
-    </div>
-  );
-}
-
-/** AccessDenied tells a viewer without API key access that the page is closed to them */
-function AccessDenied() {
-  return (
-    <div>
-      <Header title="API keys" />
-      <Banner title="Access denied">
-        You do not have permission to view API keys for this organization.
-      </Banner>
     </div>
   );
 }
@@ -93,4 +88,20 @@ function useSearch() {
       setQuery(value);
     },
   };
+}
+
+/** useProjectIdParam is the project an organizationApiKeysHref link narrowed the page to, if any */
+function useProjectIdParam(): string | undefined {
+  const { projectId } = useRouter().query;
+  if (typeof projectId !== "string" || projectId === "") return undefined;
+  return projectId;
+}
+
+/** defaultResource preselects the linked project in the create dialog, else the organization */
+function defaultResource(
+  orgId: string,
+  projectId: string | undefined,
+): ApiKeyResource {
+  if (projectId) return { projectId };
+  return { orgId };
 }

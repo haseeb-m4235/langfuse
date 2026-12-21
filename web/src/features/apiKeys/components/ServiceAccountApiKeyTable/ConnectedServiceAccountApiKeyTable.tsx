@@ -1,6 +1,10 @@
 import { useCallback, useMemo, useState } from "react";
 
-import { type FilterState, type OrderByState } from "@langfuse/shared";
+import {
+  type ColumnDefinition,
+  type FilterState,
+  type OrderByState,
+} from "@langfuse/shared";
 
 import { ConfirmationDialogController } from "@/src/components/design-system/ConfirmationDialogController/ConfirmationDialogController";
 import { FilterInput } from "@/src/components/design-system/fields/FilterInput/FilterInput";
@@ -8,8 +12,11 @@ import { type AsyncTableData } from "@/src/components/design-system/table/Table"
 import useSessionStorage from "@/src/components/useSessionStorage";
 import { apiKeyFilterColumns } from "@/src/features/apiKeys/apiKeyFilterColumns";
 import { ApiKeyNameDialogController } from "@/src/features/apiKeys/components/ApiKeyNameDialogController";
+import { canChangeServiceApiKey } from "@/src/features/apiKeys/fns/canChangeServiceApiKey";
+import { useSessionAuthorizationContext } from "@/src/features/apiKeys/hooks/useSessionAuthorizationContext";
 import { apiKeyPermissionPopupDisplay } from "@/src/features/apiKey/fns/apiKeyPermissionPopupDisplay";
 import { apiKeyResourceKinds } from "@/src/features/apiKey/fns/apiKeyResourceKinds";
+import { type AuthorizationContext } from "@/src/features/auth/policy/types";
 import { usePostHogClientCapture } from "@/src/features/posthog-analytics/usePostHogClientCapture";
 import { RolePermissionPopup } from "@/src/features/rbac/components/RolePermissionPopup";
 import { api, reportNonTrpcError } from "@/src/utils/api";
@@ -27,21 +34,29 @@ const serviceAccountScopes: ("ORGANIZATION" | "PROJECT")[] = [
   "PROJECT",
 ];
 
-/** ConnectedServiceAccountApiKeyTable loads, filters, renames and deletes the organization's service account API keys */
+/** ConnectedServiceAccountApiKeyTable loads, filters, renames and deletes the service account API keys the viewer may see, starting narrowed to initialProjectId */
 export function ConnectedServiceAccountApiKeyTable({
   orgId,
   orgName,
+  projects,
+  initialProjectId,
   searchQuery,
-  hasWriteAccess,
 }: {
   orgId: string;
   orgName: string;
+  projects: { id: string; name: string }[];
+  initialProjectId?: string;
   searchQuery: string;
-  hasWriteAccess: boolean;
 }) {
   const capture = usePostHogClientCapture();
   const utils = api.useUtils();
-  const [filter, setFilter] = useState<FilterState>([]);
+  const [filter, setFilter] = useState<FilterState>(() =>
+    projectFilter(initialProjectId),
+  );
+  const filterColumns = useMemo(
+    () => withProjectOptions(apiKeyFilterColumns, projects),
+    [projects],
+  );
   const [orderBy, setOrderBy] = useState<OrderByState>(null);
   const pagination = usePagination(
     orgId,
@@ -58,7 +73,7 @@ export function ConnectedServiceAccountApiKeyTable({
     page: pagination.state.pageIndex,
     limit: pagination.state.pageSize,
   });
-  const tableData = useTableData(apiKeys, orgName);
+  const tableData = useTableData(apiKeys, orgId, orgName);
 
   const deleteApiKey = api.apiKeys.delete.useMutation({
     onSuccess: () => utils.apiKeys.invalidate(),
@@ -105,12 +120,11 @@ export function ConnectedServiceAccountApiKeyTable({
                 }}
                 toolbarContent={
                   <FilterInput
-                    columns={apiKeyFilterColumns}
+                    columns={filterColumns}
                     value={filter}
                     onChange={setFilter}
                   />
                 }
-                hasWriteAccess={hasWriteAccess}
                 onEditName={openEditNameDialog}
                 onViewPermissions={onViewPermissions}
                 onDelete={openDeleteDialog}
@@ -156,8 +170,9 @@ function usePagination(orgId: string, filterKey: string) {
   };
 }
 
-/** useTableData maps the list query onto the table's rows */
-function useTableData(apiKeys: ListQuery, orgName: string) {
+/** useTableData maps the list query onto the table's rows, marking those the viewer may change */
+function useTableData(apiKeys: ListQuery, orgId: string, orgName: string) {
+  const ctx = useSessionAuthorizationContext();
   return useMemo<AsyncTableData<ServiceAccountApiKeyRow[]>>(() => {
     if (apiKeys.isError) {
       return { status: "error", error: "Failed to load API keys" };
@@ -165,9 +180,43 @@ function useTableData(apiKeys: ListQuery, orgName: string) {
     if (!apiKeys.data) return { status: "loading" };
     return {
       status: "success",
-      data: apiKeys.data.apiKeys.map((apiKey) => toRow(apiKey, orgName)),
+      data: apiKeys.data.apiKeys.map((apiKey) =>
+        toRow(apiKey, { ctx, orgId, orgName }),
+      ),
     };
-  }, [apiKeys.data, apiKeys.isError, orgName]);
+  }, [apiKeys.data, apiKeys.isError, ctx, orgId, orgName]);
+}
+
+/** projectFilter narrows the list to one project, or not at all */
+function projectFilter(projectId: string | undefined): FilterState {
+  if (!projectId) return [];
+  return [
+    {
+      column: "project",
+      type: "stringOptions",
+      operator: "any of",
+      value: [projectId],
+    },
+  ];
+}
+
+/** withProjectOptions offers the org's projects, by name, on the project filter column */
+function withProjectOptions(
+  columns: ColumnDefinition[],
+  projects: { id: string; name: string }[],
+): ColumnDefinition[] {
+  return columns.map((column) => {
+    if (column.id !== "project" || column.type !== "stringOptions") {
+      return column;
+    }
+    return {
+      ...column,
+      options: projects.map((project) => ({
+        value: project.id,
+        displayValue: project.name,
+      })),
+    };
+  });
 }
 
 /** withNameSearch adds the page search as a name condition */
@@ -207,7 +256,18 @@ function viewedScope(
 }
 
 /** toRow maps a listed key onto a table row */
-function toRow(apiKey: ListedApiKey, orgName: string): ServiceAccountApiKeyRow {
+function toRow(
+  apiKey: ListedApiKey,
+  {
+    ctx,
+    orgId,
+    orgName,
+  }: {
+    ctx: AuthorizationContext | undefined;
+    orgId: string;
+    orgName: string;
+  },
+): ServiceAccountApiKeyRow {
   return {
     id: apiKey.id,
     name: apiKey.name,
@@ -216,6 +276,11 @@ function toRow(apiKey: ListedApiKey, orgName: string): ServiceAccountApiKeyRow {
     expiresAt: apiKey.expiresAt,
     createdAt: apiKey.createdAt,
     createdBy: toCreator(apiKey),
+    canWrite: canChangeServiceApiKey({
+      ctx,
+      orgId,
+      projectId: apiKey.project?.id ?? null,
+    }),
   };
 }
 
