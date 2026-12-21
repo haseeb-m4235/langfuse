@@ -76,6 +76,21 @@ describe("listApiKeys", () => {
     expect(totalCount).toBe(1);
   });
 
+  it("shows a member manager every member's user keys but no service keys", async () => {
+    const org = await createOrgWithKeys();
+    const ctx = asUser(org.alice.id, org, { orgRole: "ADMIN" });
+
+    const { apiKeys } = await listApiKeys({
+      ctx,
+      input: { orgId: org.id, scopes: [...allScopes] },
+    });
+
+    expect(apiKeys.map((key) => key.id)).toEqual(
+      expect.arrayContaining([org.keys.alice, org.keys.bob]),
+    );
+    expect(apiKeys.map((key) => key.id)).not.toContain(org.keys.org);
+  });
+
   it("shows nothing of an org the caller does not belong to", async () => {
     const org = await createOrgWithKeys();
     const other = await createOrgWithKeys();

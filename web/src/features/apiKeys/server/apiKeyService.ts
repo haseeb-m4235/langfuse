@@ -629,15 +629,23 @@ async function readableProjectIds(
     .filter((id) => hasAccess({ ctx, action: "apiKeys:read", projectId: id }));
 }
 
-/** userKeysWhere shows every member's user keys to org key managers, and others only their own */
+/** userKeysWhere shows every member's user keys to those who may delete them, and others only their own */
 function userKeysWhere(
   ctx: ServerContext,
   orgId: string,
 ): Prisma.ApiKeyWhereInput[] {
-  if (canManageOrgApiKeys(ctx, orgId)) return [{ scope: "USER", orgId }];
+  if (canManageMemberUserKeys(ctx, orgId)) return [{ scope: "USER", orgId }];
   const userId = principalUserId(ctx.principal);
   if (!userId) return [];
   return [{ scope: "USER", orgId, userId }];
+}
+
+/** canManageMemberUserKeys reports whether the caller may delete any member's user keys: org key managers and member managers */
+function canManageMemberUserKeys(ctx: ServerContext, orgId: string): boolean {
+  return (
+    canManageOrgApiKeys(ctx, orgId) ||
+    hasAccess({ ctx, action: "organizationMembers:CUD", orgId })
+  );
 }
 
 function canManageOrgApiKeys(ctx: ServerContext, orgId: string): boolean {
