@@ -232,14 +232,18 @@ Model Availability" in `automated-audit.md` for the removal criteria.
   (both remain selectable). Cache writes are 1.25x input (30m default) and
   2.5x input (12h), consistent with the family's 1.25x/2.5x cache-write
   convention.
-- **Cyber models** — `gpt-6-cyber` and `gpt-5.6-cyber` have public model pages
-  and prices, so they are priced (Standard and Large Context only; neither page
-  lists Fast or Flex). Both price cache writes at 1.25x the tier's own input
-  rate (the 30m default), in both the Standard and Large Context tiers;
-  `gpt-6-cyber`'s own model page now publishes the Large Context cache-write
-  rate explicitly ($50/MTok 30m, $100/MTok 12h on a $40/MTok Large Context
-  input rate), confirming the same 1.25x relationship as Standard ($25/MTok on
-  $20/MTok input).
+- **Cyber models** — `gpt-6-cyber`, `gpt-5.6-cyber`, and `gpt-6.2-cyber` have
+  public model pages and prices, so they are priced (Standard and Large
+  Context only; neither page lists Fast or Flex). All three price cache
+  writes at 1.25x the tier's own input rate (the 30m default), in both the
+  Standard and Large Context tiers; each model's own page publishes the Large
+  Context cache-write rate explicitly, confirming the same 1.25x relationship
+  as Standard (e.g. `gpt-6.2-cyber`: $50/MTok 30m, $100/MTok 12h on a
+  $40/MTok Standard input rate; $100/MTok 30m, $200/MTok 12h on an $80/MTok
+  Large Context input rate). `gpt-6.2-cyber` ("Daybreak Red") requires
+  access-program approval (`access_programs.cyber: "daybreak_red"`) like the
+  `-healthcare`/`-law` verticals; priced for historical cost lookups but not
+  added to `openAIModels`, matching those verticals.
 - **Out of scope** — The deprecated `gpt-5.5-cyber-preview` and
   `gpt-5.4-cyber`, GPT-Rosalind (`gpt-rosalind-research`,
   `gpt-rosalind-discovery`, `gpt-6-rosalind`), and the open-weight `gpt-oss-*`
